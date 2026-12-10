@@ -108,9 +108,6 @@ async def issue_entry_ticket(event_id: UUID, payload: TicketedEntryRequest, user
 
 @router.post("/organizations/{org_id}/events", status_code=status.HTTP_201_CREATED)
 async def create_event(org_id: UUID, payload: EventCreate, user: User) -> dict:
-    profile = database_client(user["access_token"]).table("profiles").select("account_type").eq("id", user["id"]).maybe_single().execute()
-    if not profile.data or profile.data.get("account_type") != "organizer":
-        raise HTTPException(status_code=403, detail="Organizer account required to create events")
     require_org_role(user, str(org_id), ("owner", "admin"))
     client = database_client(user["access_token"])
     result = client.table("events").insert({"org_id": str(org_id), **payload.model_dump()}).execute()

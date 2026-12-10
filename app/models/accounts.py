@@ -95,13 +95,13 @@ class OrganizationInvitationInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     email: str | None = Field(default=None, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-    phone: str | None = Field(default=None, min_length=7, max_length=40)
+    phone: str | None = Field(default=None, pattern=r"^\+[1-9]\d{1,14}$")
     role: Literal["admin", "staff"] = "staff"
 
     @model_validator(mode="after")
     def require_contact(self):
-        if not self.email and not self.phone:
-            raise ValueError("An email or phone number is required")
+        if bool(self.email) == bool(self.phone):
+            raise ValueError("Provide exactly one email address or phone number")
         return self
 
 

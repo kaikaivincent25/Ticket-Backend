@@ -4,9 +4,11 @@ import hashlib
 import secrets
 from datetime import UTC, datetime
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
+from postgrest.exceptions import APIError
 
 from .api.routes import events_router, queue_router
 from .models.accounts import (
@@ -33,9 +35,8 @@ ProfileUpdate = ProfileUpdateInput
 OrganizationCreate = OrganizationCreateInput
 
 
-class MemberCreate(BaseModel):
-    user_id: str
-    role: str = Field(default="staff", pattern=r"^(admin|staff)$")
+class OwnershipTransferInput(BaseModel):
+    new_owner_user_id: UUID
 
 
 class DocumentCreate(BaseModel):
@@ -110,14 +111,18 @@ async def update_profile(payload: ProfileUpdate, user: User) -> dict:
 @router.get("/api/v1/organizations")
 async def list_organizations(user: User) -> list[dict]:
     result = database_client(user["access_token"]).table("org_members").select("org_id,role,organizations(id,name,slug,owner_id,profile_status,verification_status,created_at,updated_at)").eq("user_id", user["id"]).execute()
-    return result.data or []
+    return [
+        {
+            "organization_id": membership["org_id"],
+            "role": membership["role"],
+            "organizations": membership.get("organizations"),
+        }
+        for membership in result.data or []
+    ]
 
 
 @router.post("/api/v1/organizations", status_code=201)
 async def create_organization(payload: OrganizationCreate, user: User) -> dict:
-    profile = database_client(user["access_token"]).table("profiles").select("account_type").eq("id", user["id"]).maybe_single().execute()
-    if not profile.data or profile.data.get("account_type") != "organizer":
-        raise HTTPException(status_code=403, detail="Organizer account required to create an organization")
     data = payload.model_dump(mode="json")
     data["owner_id"] = user["id"]
     result = database_client(user["access_token"]).table("organizations").insert(data).execute()
@@ -200,8 +205,8 @@ async def create_organization_invitation(organization_id: str, payload: Organiza
     token = secrets.token_urlsafe(32)
     invitation = {
         "organization_id": organization_id,
-        "email": payload.email.lower() if payload.email else None,
-        "phone": payload.phone,
+        "email": payload.email.strip().lower() if payload.email else None,
+        "phone": payload.phone.strip() if payload.phone else None,
         "role": payload.role,
         "invited_by": user["id"],
         "token_hash": hashlib.sha256(token.encode()).hexdigest(),
@@ -215,23 +220,25 @@ async def create_organization_invitation(organization_id: str, payload: Organiza
 @router.post("/api/v1/invitations/{token}/accept")
 async def accept_organization_invitation(token: str, user: User) -> dict:
     client = database_client(user["access_token"])
-    invitation = client.table("organization_invitations").select("id,organization_id,email,role,expires_at,accepted_at,revoked_at").eq("token_hash", hashlib.sha256(token.encode()).hexdigest()).maybe_single().execute()
-    if not invitation.data:
-        raise HTTPException(status_code=404, detail="Invitation not found")
-    data = invitation.data
-    email_matches = data.get("email") and data["email"].lower() == (user.get("email") or "").lower()
-    phone_matches = data.get("phone") and data["phone"] == user.get("phone")
-    if not email_matches and not phone_matches:
-        raise HTTPException(status_code=403, detail="Invitation email does not match the signed-in account")
-    if data.get("expires_at") and datetime.fromisoformat(data["expires_at"].replace("Z", "+00:00")) <= datetime.now(UTC):
-        raise HTTPException(status_code=410, detail="Invitation has expired")
-    if data.get("accepted_at") or data.get("revoked_at"):
-        raise HTTPException(status_code=409, detail="Invitation is no longer active")
-    result = client.table("org_members").upsert({"org_id": data["organization_id"], "user_id": user["id"], "role": data["role"]}, on_conflict="org_id,user_id").execute()
+    try:
+        result = client.rpc(
+            "accept_organization_invitation",
+            {"p_token_hash": hashlib.sha256(token.encode()).hexdigest()},
+        ).execute()
+    except APIError as error:
+        error_status = {
+            "P0002": (404, "Invitation not found"),
+            "P0003": (410, "Invitation has expired"),
+            "P0004": (409, "Invitation is no longer active or the account is already a member"),
+            "42501": (403, "Invitation contact does not match the signed-in account"),
+            "22023": (400, "Invitation role is invalid"),
+        }.get(error.code)
+        if error_status:
+            raise HTTPException(status_code=error_status[0], detail=error_status[1]) from error
+        raise
     if not result.data:
-        raise HTTPException(status_code=400, detail="Membership could not be created")
-    client.table("organization_invitations").update({"accepted_at": datetime.now(UTC).isoformat()}).eq("id", data["id"]).execute()
-    return result.data[0]
+        raise HTTPException(status_code=400, detail="Invitation could not be accepted")
+    return result.data
 
 
 @router.get("/api/v1/organizations/{organization_id}/members")
@@ -243,27 +250,45 @@ async def list_members(organization_id: str, user: User) -> list[dict]:
     return client.table("org_members").select("org_id,user_id,role,created_at").eq("org_id", organization_id).execute().data or []
 
 
-@router.post("/api/v1/organizations/{organization_id}/members", status_code=201)
-async def add_member(organization_id: str, payload: MemberCreate, user: User) -> dict:
-    client = database_client(user["access_token"])
-    membership = client.table("org_members").select("role").eq("org_id", organization_id).eq("user_id", user["id"]).maybe_single().execute()
-    if not membership.data or membership.data["role"] not in ("owner", "admin"):
-        raise HTTPException(status_code=403, detail="Organization permission required")
-    result = client.table("org_members").insert({"org_id": organization_id, **payload.model_dump()}).execute()
-    if not result.data:
-        raise HTTPException(status_code=400, detail="Member could not be added")
-    return result.data[0]
-
-
 @router.patch("/api/v1/organizations/{organization_id}/members/{member_user_id}")
 async def update_member_role(organization_id: str, member_user_id: str, payload: MembershipUpdateInput, user: User) -> dict:
     require_org_admin(organization_id, user)
     if member_user_id == user["id"]:
-        raise HTTPException(status_code=409, detail="Use ownership transfer before changing your own organization role")
-    result = database_client(user["access_token"]).table("org_members").update({"role": payload.role}).eq("org_id", organization_id).eq("user_id", member_user_id).execute()
+        raise HTTPException(status_code=409, detail="You cannot change your own organization role")
+    client = database_client(user["access_token"])
+    current = client.table("org_members").select("role").eq("org_id", organization_id).eq("user_id", member_user_id).maybe_single().execute()
+    if not current.data:
+        raise HTTPException(status_code=404, detail="Member not found")
+    if current.data["role"] == "owner":
+        raise HTTPException(status_code=409, detail="Organization ownership cannot be changed through member role updates")
+    result = client.table("org_members").update({"role": payload.role}).eq("org_id", organization_id).eq("user_id", member_user_id).execute()
     if not result.data:
         raise HTTPException(status_code=404, detail="Member not found")
     return result.data[0]
+
+
+@router.post("/api/v1/organizations/{organization_id}/transfer-ownership")
+async def transfer_organization_ownership(organization_id: UUID, payload: OwnershipTransferInput, user: User) -> dict:
+    try:
+        result = database_client(user["access_token"]).rpc(
+            "transfer_organization_ownership",
+            {
+                "p_organization_id": str(organization_id),
+                "p_new_owner_id": str(payload.new_owner_user_id),
+            },
+        ).execute()
+    except APIError as error:
+        error_status = {
+            "P0002": (404, "Organization not found"),
+            "42501": (403, "Only the organization owner can transfer ownership"),
+            "22023": (422, "The new owner must be an existing organization member"),
+        }.get(error.code)
+        if error_status:
+            raise HTTPException(status_code=error_status[0], detail=error_status[1]) from error
+        raise
+    if not result.data:
+        raise HTTPException(status_code=400, detail="Organization ownership could not be transferred")
+    return result.data
 
 
 @router.get("/api/v1/documents")
