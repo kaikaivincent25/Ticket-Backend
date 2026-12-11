@@ -125,7 +125,16 @@ async def list_organizations(user: User) -> list[dict]:
 async def create_organization(payload: OrganizationCreate, user: User) -> dict:
     data = payload.model_dump(mode="json")
     data["owner_id"] = user["id"]
-    result = database_client(user["access_token"]).table("organizations").insert(data).execute()
+    try:
+        result = database_client(user["access_token"]).table("organizations").insert(data).execute()
+    except APIError as error:
+        if error.code == "23505":
+            raise HTTPException(status_code=409, detail="An organization with this slug already exists") from error
+        if error.code == "42501":
+            raise HTTPException(status_code=403, detail="You do not have permission to create this organization") from error
+        if error.code in {"42703", "42P01"}:
+            raise HTTPException(status_code=503, detail="Organization storage is out of date. Apply the latest Supabase migrations, then try again.") from error
+        raise HTTPException(status_code=400, detail="The organization could not be created. Check the organization details and try again.") from error
     if not result.data:
         raise HTTPException(status_code=400, detail="Organization could not be created")
     return result.data[0]

@@ -17,7 +17,18 @@ app = FastAPI(title="FlowPass API", version="0.1.0")
 @app.middleware("http")
 async def attach_request_id(request: Request, call_next):
     request.state.request_id = request.headers.get("X-Request-ID") or str(uuid4())
-    response = await call_next(request)
+    try:
+        response = await call_next(request)
+    except Exception as error:
+        # ServerErrorMiddleware can re-raise an unhandled exception outside
+        # CORSMiddleware. Build the same safe response here so browser clients
+        # can actually read the error and its request reference.
+        response = await unhandled_exception_handler(request, error)
+        origin = request.headers.get("origin")
+        if origin and origin in FLOWPASS_ALLOWED_ORIGINS:
+            response.headers["Access-Control-Allow-Origin"] = origin
+            response.headers["Access-Control-Allow-Credentials"] = "true"
+            response.headers["Vary"] = "Origin"
     response.headers["X-Request-ID"] = request.state.request_id
     return response
 
